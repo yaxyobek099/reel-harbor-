@@ -71,3 +71,42 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+    import asyncio
+import os
+from aiogram import Bot, Dispatcher
+from aiogram.filters import Command
+from aiogram.types import Message
+from aiohttp import web
+
+TOKEN = os.environ["BOT_TOKEN"]
+dp = Dispatcher()
+
+
+@dp.message(Command("start"))
+async def cmd_start(message: Message) -> None:
+    await message.answer(
+        "Welcome! Send an Instagram Reel, post, or video link — I’ll download it for you in a flash. "
+        "(Xush kelibsiz! Instagram Reels, post yoki video havolasini yuboring — bir zumda yuklab beraman.)"
+    )
+
+
+async def start_health_server() -> None:
+    app = web.Application()
+    app.router.add_get("/", lambda request: web.Response(text="OK"))
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+
+    port = int(os.environ.get("PORT", "8080"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
+async def main() -> None:
+    await start_health_server()
+    bot = Bot(token=TOKEN)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

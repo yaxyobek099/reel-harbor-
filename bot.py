@@ -122,3 +122,116 @@ def touch_user(user_id: int) -> int:
     data[str(user_id)] = datetime.now(timezone.utc).isoformat()
     USERS_FILE.write_text(json.dumps(data))
     return len(data)
+    import asyncio
+import os
+import re
+import tempfile
+import uuid
+from pathlib import Path
+
+from aiohttp import ClientSession, web
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+import yt_dlp
+
+TOKEN = os.environ["BOT_TOKEN"]
+dp = Dispatcher()
+
+IG_REGEX = re.compile(r"https?://(www\.)?instagram\.com/(reel|reels|p|tv)/[^\s]+")
+MEDIA_CACHE: dict[str, dict[str, str]] = {}
+
+
+def media_keyboard(key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Music", callback_data=f"music:{key}"),
+                InlineKeyboardButton(text="Lyrics", callback_data=f"lyrics:{key}"),
+            ]
+        ]
+    )
+
+
+def extract_meta_and_download(url: str, output_dir: str, audio_only: bool = False) -> tuple[str, dict]:
+    if audio_only:
+        ydl_opts = {
+            "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
+            "format": "bestaudio/best",
+            "quiet": True,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+        }
+    else:
+        ydl_opts = {
+            "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
+            "format": "mp4/best",
+            "quiet": True,
+        }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        path = Path(ydl.prepare_filename(info))
+        if audio_only:
+            mp3_path = path.with_suffix(".mp3")
+            file_path = str(mp3_path if mp3_path.exists() else path)
+        else:
+            file_path = str(path)
+
+        meta = {
+            "url": url,
+            "track": (info.get("track") or info.get("title") or "").strip(),
+            "artist": (info.get("artist") or info.get("uploader") or "").strip(),
+        }
+        return file_path, meta
+
+
+async def fetch_lyrics(track: str, artist: str) -> str | None:
+    if not track and not artist:
+        return None
+
+    params = {"track_name": track}
+    if artist:
+        params["artist_name"] = artist
+
+    timeout = None
+    async with ClientSession() as session:
+        try:
+            async with session.get(
+                "https://lrclib.net/api/search",
+                params=params,
+                timeout=12,
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                items = await resp.json()
+        except Exception:
+            return None
+
+    if not isinstance(items, list) or not items:
+        return None
+
+    for item in items:
+        plain = item.get("plainLyrics")
+        if plain and plain.strip():
+            title = item.get("trackName") or track
+            singer = item.get("artistName") or artist
+            header = f"{singer} — {title}\n\n".strip()
+            return f"{header}{plain.strip()}"
+
+    return None
+
+
+@dp.message(Command("start"))
+async def cmd

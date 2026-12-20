@@ -110,3 +110,15 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+    import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+USERS_FILE = Path("/tmp/users.json")
+
+
+def touch_user(user_id: int) -> int:
+    data = json.loads(USERS_FILE.read_text()) if USERS_FILE.exists() else {}
+    data[str(user_id)] = datetime.now(timezone.utc).isoformat()
+    USERS_FILE.write_text(json.dumps(data))
+    return len(data)

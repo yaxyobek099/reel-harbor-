@@ -1,0 +1,73 @@
+import asyncio
+import os
+import re
+import tempfile
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import FSInputFile, Message
+import yt_dlp
+
+TOKEN = os.getenv("BOT_TOKEN")
+dp = Dispatcher()
+
+IG_REGEX = re.compile(r"https?://(www\.)?instagram\.com/(reel|reels|p|tv)/[^\s]+")
+
+
+def download_ig_video(url: str, output_dir: str) -> str:
+    ydl_opts = {
+        "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
+        "format": "mp4/best",
+        "noplaylist": True,
+        "quiet": True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        return ydl.prepare_filename(info)
+
+
+@dp.message(Command("start"))
+async def cmd_start(message: Message) -> None:
+    await message.answer(
+        "Salom! Instagram Reels yoki video havolasini yuboring, yuklab beraman."
+    )
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(
+        "Shunchaki ochiq (public) Instagram Reel yoki post havolasini tashlang."
+    )
+
+
+@dp.message(F.text)
+async def handle_instagram_link(message: Message) -> None:
+    match = IG_REGEX.search(message.text.strip())
+    if not match:
+        await message.answer("Iltimos, to‘g‘ri Instagram video havolasini yuboring.")
+        return
+
+    url = match.group(0)
+    status_msg = await message.answer("Video yuklanmoqda, biroz kuting...")
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            file_path = await asyncio.to_thread(download_ig_video, url, tmpdir)
+            video = FSInputFile(file_path)
+            await message.answer_video(video=video, caption="@reel_harbor_bot")
+        await status_msg.delete()
+    except Exception:
+        await status_msg.edit_text(
+            "Yuklab bo‘lmadi. Akkaunt yopiq (private) bo‘lishi yoki Instagram vaqtincha bloklagan bo‘lishi mumkin."
+        )
+
+
+async def main() -> None:
+    if not TOKEN:
+        raise ValueError("BOT_TOKEN muhit o'zgaruvchisi topilmadi!")
+    bot = Bot(token=TOKEN)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

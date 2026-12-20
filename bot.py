@@ -198,7 +198,6 @@ async def handle_lyrics_button(callback: CallbackQuery) -> None:
 async def start_health_server() -> None:
     app = web.Application()
     app.router.add_get("/", lambda request: web.Response(text="OK"))
-    app.router.add_head("/", lambda request: web.Response(text="OK"))
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", "8080"))

@@ -1,20 +1,22 @@
 import asyncio
+import json
 import logging
 import os
 import re
 import shutil
 import tempfile
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    BufferedInputFile,
     CallbackQuery,
     FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     Message,
 )
 
@@ -26,7 +28,7 @@ logger = logging.getLogger("reel_harbor_bot")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "").strip().lstrip("@")
-PORT = int(os.environ.get("PORT", "8080"))
+PORT = int(os.environ.get("PORT", "10000"))
 
 IG_API_URL = os.environ.get("IG_API_URL", "").strip()
 IG_API_HOST = os.environ.get("IG_API_HOST", "").strip()
@@ -97,7 +99,10 @@ TEXTS = {
     },
 }
 
-IG_URL_RE = re.compile(r"(https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/[A-Za-z0-9._-]+/?(?:\?[^\s]*)?)", re.I)
+IG_URL_RE = re.compile(
+    r"(https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/[A-Za-z0-9._-]+/?(?:\?[^\s]*)?)",
+    re.I,
+)
 
 
 def get_lang(user_id: int) -> str:
@@ -147,6 +152,7 @@ def _extract_download_url(payload: object) -> tuple[str | None, str]:
 
 
 async def fetch_instagram_api(url: str) -> dict | None:
+    logger.info("IG API start url=%s method=%s param=%s", IG_API_URL or "<EMPTY>", IG_API_METHOD, IG_API_PARAM)
     if not IG_API_URL:
         return None
 
@@ -173,15 +179,17 @@ async def fetch_instagram_api(url: str) -> dict | None:
             logger.warning("IG API non-200 body: %s", text[:300])
             return None
 
-        import json
-
         data = json.loads(text)
         if isinstance(data, dict) and data.get("ok") is False:
+            logger.warning("IG API ok=false body: %s", text[:300])
             return None
 
         download_url, caption = _extract_download_url(data)
         if not download_url:
-            logger.warning("IG API missing download_url in keys: %s", list(data.keys()) if isinstance(data, dict) else type(data))
+            logger.warning(
+                "IG API missing download_url in keys: %s",
+                list(data.keys()) if isinstance(data, dict) else type(data),
+            )
             return None
 
         return {
@@ -200,6 +208,7 @@ async def download_from_url(video_url: str, dest_path: Path) -> bool:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
             async with session.get(video_url) as resp:
                 if resp.status != 200:
+                    logger.warning("Direct video download status=%s", resp.status)
                     return False
                 with dest_path.open("wb") as f:
                     async for chunk in resp.content.iter_chunked(65536):
@@ -281,9 +290,7 @@ async def search_lyrics(query: str) -> str | None:
     return None
 
 
-def media_keyboard(cache_id: str, user_id: int):
-    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-
+def media_keyboard(cache_id: str, user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [

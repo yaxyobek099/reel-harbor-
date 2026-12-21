@@ -2,365 +2,452 @@ import asyncio
 import logging
 import os
 import re
-import subprocess
+import shutil
 import tempfile
-import uuid
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
-from aiohttp import ClientSession, ClientTimeout, web
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command
+import aiohttp
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     Message,
 )
-import yt_dlp
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("reel_harbor")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("reel_harbor_bot")
 
-IG_REGEX = re.compile(r"https?://(www\.)?instagram\.com/(reel|reels|p|tv)/[^\s]+")
-MEDIA_CACHE: dict[str, dict] = {}
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "").strip().lstrip("@")
+PORT = int(os.environ.get("PORT", "8080"))
+
+IG_API_URL = os.environ.get("IG_API_URL", "").strip()
+IG_API_HOST = os.environ.get("IG_API_HOST", "").strip()
+IG_API_KEY = os.environ.get("IG_API_KEY", "").strip()
+IG_API_HEADER = os.environ.get("IG_API_HEADER", "x-rapidapi-key").strip() or "x-rapidapi-key"
+IG_API_METHOD = os.environ.get("IG_API_METHOD", "GET").strip().upper()
+IG_API_PARAM = os.environ.get("IG_API_PARAM", "url").strip() or "url"
+
 USER_LANG: dict[int, str] = {}
-COOKIES_PATH = Path("/app/cookies.txt")
+MEDIA_CACHE: dict[str, dict] = {}
+
+TEXTS = {
+    "uz": {
+        "start": (
+            "Assalomu alaykum! Instagram Reels havolasini yuboring — videoni yuklab beraman.\n\n"
+            "Buyruqlar:\n"
+            "/start — Boshlash\n"
+            "/help — Yordam\n"
+            "/lang — Tilni almashtirish (UZ/EN)\n"
+            "/support — Admin bilan bog‘lanish"
+        ),
+        "help": (
+            "1. Ochiq Instagram Reels yoki post havolasini yuboring.\n"
+            "2. Video ostidagi <b>Music</b> tugmasi bilan MP3/audio ajratasiz.\n"
+            "3. <b>Lyrics</b> tugmasi bilan qo‘shiq matnini qidirasiz."
+        ),
+        "lang_set": "Til <b>O‘zbekcha (UZ)</b> ga o‘zgartirildi.",
+        "support_missing": "Admin kontakt manzili hali sozlanmagan.",
+        "support_ok": "Admin bilan bog‘lanish: @{admin}",
+        "invalid_url": "Iltimos, to‘g‘ri Instagram Reels/post havolasini yuboring.",
+        "downloading": "Yuklanmoqda, biroz kuting...",
+        "download_failed": "Videoni yuklab bo‘lmadi. Server IP bloklangan bo‘lishi mumkin.",
+        "btn_music": "Music",
+        "btn_lyrics": "Lyrics",
+        "audio_processing": "Audio ajratilyapti...",
+        "audio_failed": "Audioni ajratib bo‘lmadi (ffmpeg yoki manba fayl xatosi).",
+        "media_expired": "Kesh muddati tugagan. Havolani qayta yuboring.",
+        "lyrics_loading": "Matn qidirilyapti...",
+        "lyrics_not_found": "Qo‘shiq matni topilmadi.",
+    },
+    "en": {
+        "start": (
+            "Welcome! Send an Instagram Reels link and I will download the video.\n\n"
+            "Commands:\n"
+            "/start — Start\n"
+            "/help — Help\n"
+            "/lang — Switch language (UZ/EN)\n"
+            "/support — Contact admin"
+        ),
+        "help": (
+            "1. Send a public Instagram Reels or post link.\n"
+            "2. Use <b>Music</b> under the video to extract audio.\n"
+            "3. Use <b>Lyrics</b> to search for song lyrics."
+        ),
+        "lang_set": "Language switched to <b>English (EN)</b>.",
+        "support_missing": "Admin contact is not configured yet.",
+        "support_ok": "Contact admin: @{admin}",
+        "invalid_url": "Please send a valid Instagram Reels/post URL.",
+        "downloading": "Downloading, please wait...",
+        "download_failed": "Failed to download video. Server IP may be blocked.",
+        "btn_music": "Music",
+        "btn_lyrics": "Lyrics",
+        "audio_processing": "Extracting audio...",
+        "audio_failed": "Failed to extract audio.",
+        "media_expired": "Cached item expired. Please send the link again.",
+        "lyrics_loading": "Searching lyrics...",
+        "lyrics_not_found": "Lyrics not found.",
+    },
+}
+
+IG_URL_RE = re.compile(r"(https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/[A-Za-z0-9._-]+/?(?:\?[^\s]*)?)", re.I)
 
 
-def get_lang(user_id: int | None) -> str:
-    if user_id is None:
-        return "uz"
+def get_lang(user_id: int) -> str:
     return USER_LANG.get(user_id, "uz")
 
 
-def media_keyboard(key: str, lang: str = "uz") -> InlineKeyboardMarkup:
-    music_text = "Music" if lang == "en" else "Musiqa"
-    lyrics_text = "Lyrics" if lang == "en" else "Matn"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text=music_text, callback_data=f"music:{key}"),
-                InlineKeyboardButton(text=lyrics_text, callback_data=f"lyrics:{key}"),
-            ]
-        ]
-    )
+def tr(user_id: int, key: str) -> str:
+    return TEXTS.get(get_lang(user_id), TEXTS["uz"])[key]
 
 
-def lang_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="O‘zbekcha", callback_data="lang:uz"),
-                InlineKeyboardButton(text="English", callback_data="lang:en"),
-            ]
-        ]
-    )
+def clean_url(raw_text: str) -> str | None:
+    match = IG_URL_RE.search(raw_text or "")
+    if not match:
+        return None
+    url = match.group(1).strip()
+    parsed = urlparse(url)
+    path = parsed.path if parsed.path.endswith("/") else parsed.path + "/"
+    return f"https://www.instagram.com{path}"
 
 
-def base_ydl_opts(output_dir: str, audio_only: bool) -> dict:
-    opts: dict = {
-        "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
-        "quiet": True,
-        "no_warnings": True,
-        "nocheckcertificate": True,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
-                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-            )
-        },
-    }
-    if COOKIES_PATH.exists() and COOKIES_PATH.stat().st_size > 0:
-        opts["cookiefile"] = str(COOKIES_PATH)
-
-    if audio_only:
-        opts["format"] = "bestaudio/best"
-        opts["postprocessors"] = [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ]
-    else:
-        opts["format"] = "mp4/bestvideo+bestaudio/best"
-    return opts
+def _extract_download_url(payload: object) -> tuple[str | None, str]:
+    if isinstance(payload, dict):
+        for key in ("download_url", "video_url", "url", "media_url", "hd_url", "sd_url"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.startswith("http"):
+                caption = str(payload.get("caption") or payload.get("title") or "")
+                return val, caption
+        for container_key in ("data", "result", "media"):
+            sub = payload.get(container_key)
+            if sub is not None:
+                found, cap = _extract_download_url(sub)
+                if found:
+                    return found, cap
+        medias = payload.get("medias") or payload.get("formats")
+        if isinstance(medias, list):
+            for item in medias:
+                if isinstance(item, dict):
+                    val = item.get("url") or item.get("download_url")
+                    if isinstance(val, str) and val.startswith("http"):
+                        return val, str(payload.get("caption") or payload.get("title") or "")
+    elif isinstance(payload, list):
+        for item in payload:
+            found, cap = _extract_download_url(item)
+            if found:
+                return found, cap
+    return None, ""
 
 
-def extract_meta_and_download(url: str, output_dir: str, audio_only: bool = False) -> tuple[str, dict]:
-    ydl_opts = base_ydl_opts(output_dir, audio_only)
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        path = Path(ydl.prepare_filename(info))
-        if audio_only:
-            mp3_path = path.with_suffix(".mp3")
-            file_path = str(mp3_path if mp3_path.exists() else path)
-        else:
-            mp4_path = path.with_suffix(".mp4")
-            file_path = str(mp4_path if mp4_path.exists() else path)
-
-        meta = {
-            "url": url,
-            "track": (info.get("track") or info.get("title") or "").strip(),
-            "artist": (info.get("artist") or info.get("uploader") or "").strip(),
-        }
-        return file_path, meta
-
-
-def extract_mp3_from_video(video_path: Path, mp3_path: Path) -> None:
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(video_path),
-            "-vn",
-            "-acodec",
-            "libmp3lame",
-            "-q:a",
-            "2",
-            str(mp3_path),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-
-async def fetch_lyrics(track: str, artist: str) -> str | None:
-    if not track and not artist:
+async def fetch_instagram_api(url: str) -> dict | None:
+    if not IG_API_URL:
         return None
 
-    params = {"track_name": track}
-    if artist:
-        params["artist_name"] = artist
+    headers = {"Accept": "application/json"}
+    if IG_API_KEY:
+        headers[IG_API_HEADER] = IG_API_KEY
+    if IG_API_HOST:
+        headers["x-rapidapi-host"] = IG_API_HOST
 
-    timeout = ClientTimeout(total=12)
-    async with ClientSession(timeout=timeout) as session:
-        try:
-            async with session.get("https://lrclib.net/api/search", params=params) as resp:
-                if resp.status != 200:
-                    return None
-                items = await resp.json()
-        except Exception:
+    timeout = aiohttp.ClientTimeout(total=35)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            if IG_API_METHOD == "POST":
+                async with session.post(IG_API_URL, headers=headers, json={IG_API_PARAM: url}) as resp:
+                    status = resp.status
+                    text = await resp.text()
+            else:
+                async with session.get(IG_API_URL, headers=headers, params={IG_API_PARAM: url}) as resp:
+                    status = resp.status
+                    text = await resp.text()
+
+        logger.info("IG API response status=%s", status)
+        if status != 200:
+            logger.warning("IG API non-200 body: %s", text[:300])
             return None
 
-    if not isinstance(items, list):
+        import json
+
+        data = json.loads(text)
+        if isinstance(data, dict) and data.get("ok") is False:
+            return None
+
+        download_url, caption = _extract_download_url(data)
+        if not download_url:
+            logger.warning("IG API missing download_url in keys: %s", list(data.keys()) if isinstance(data, dict) else type(data))
+            return None
+
+        return {
+            "download_url": download_url,
+            "caption": caption,
+        }
+    except Exception as exc:
+        logger.warning("IG API error: %s", exc)
         return None
 
-    for item in items:
-        plain = item.get("plainLyrics")
-        if plain and plain.strip():
-            title = item.get("trackName") or track
-            singer = item.get("artistName") or artist
-            header = f"{singer} — {title}\n\n".strip()
-            return f"{header}{plain.strip()}"
 
+async def download_from_url(video_url: str, dest_path: Path) -> bool:
+    timeout = aiohttp.ClientTimeout(total=120)
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(video_url) as resp:
+                if resp.status != 200:
+                    return False
+                with dest_path.open("wb") as f:
+                    async for chunk in resp.content.iter_chunked(65536):
+                        f.write(chunk)
+        return dest_path.exists() and dest_path.stat().st_size > 1024
+    except Exception as exc:
+        logger.warning("Direct video download error: %s", exc)
+        return False
+
+
+def _ytdlp_download(url: str, out_tmpl: str) -> tuple[bool, str]:
+    try:
+        import yt_dlp
+    except ImportError:
+        return False, ""
+
+    ydl_opts = {
+        "outtmpl": out_tmpl,
+        "format": "mp4/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            title = str((info or {}).get("title") or "")
+            return True, title
+    except Exception as exc:
+        logger.warning("yt-dlp error: %s", exc)
+        return False, ""
+
+
+async def extract_mp3(video_path: Path, mp3_path: Path) -> bool:
+    if not shutil.which("ffmpeg"):
+        return False
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(video_path),
+        "-vn",
+        "-acodec",
+        "libmp3lame",
+        "-q:a",
+        "3",
+        str(mp3_path),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    code = await proc.wait()
+    return code == 0 and mp3_path.exists() and mp3_path.stat().st_size > 1024
+
+
+async def search_lyrics(query: str) -> str | None:
+    q = (query or "").strip()
+    if not q:
+        return None
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get("https://lrclib.net/api/search", params={"q": q}) as resp:
+                if resp.status != 200:
+                    return None
+                items = await resp.json(content_type=None)
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            plain = (item.get("plainLyrics") or "").strip()
+            if plain:
+                title = item.get("trackName") or q
+                artist = item.get("artistName") or ""
+                header = f"<b>{title}</b>" + (f" — {artist}" if artist else "")
+                return f"{header}\n\n{plain[:3500]}"
+    except Exception as exc:
+        logger.warning("lrclib error: %s", exc)
     return None
 
 
-dp = Dispatcher()
+def media_keyboard(cache_id: str, user_id: int):
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=tr(user_id, "btn_music"), callback_data=f"music:{cache_id}"),
+                InlineKeyboardButton(text=tr(user_id, "btn_lyrics"), callback_data=f"lyrics:{cache_id}"),
+            ]
+        ]
+    )
 
 
-@dp.message(Command("start"))
-async def cmd_start(message: Message) -> None:
-    lang = get_lang(message.from_user.id if message.from_user else None)
-    if lang == "en":
-        text = (
-            "Welcome! Send an Instagram Reel, post, or video link — I’ll download it for you.\n"
-            "Commands: /start, /help, /lang, /support"
-        )
-    else:
-        text = (
-            "Xush kelibsiz! Instagram Reels, post yoki video havolasini yuboring — yuklab beraman.\n"
-            "Buyruqlar: /start, /help, /lang, /support"
-        )
-    await message.answer(text)
+router = Router()
 
 
-@dp.message(Command("help"))
-async def cmd_help(message: Message) -> None:
-    lang = get_lang(message.from_user.id if message.from_user else None)
-    if lang == "en":
-        text = (
-            "How to use:\n"
-            "1. Send a public Instagram Reel or video link.\n"
-            "2. Tap Music to extract MP3 audio.\n"
-            "3. Tap Lyrics to search song lyrics.\n"
-            "Commands: /start, /help, /lang, /support"
-        )
-    else:
-        text = (
-            "Foydalanish:\n"
-            "1. Ochiq Instagram Reels yoki video havolasini yuboring.\n"
-            "2. Music/Musiqa tugmasi bilan MP3 ajrating.\n"
-            "3. Lyrics/Matn tugmasi bilan qo‘shiq so‘zini qidiring.\n"
-            "Buyruqlar: /start, /help, /lang, /support"
-        )
-    await message.answer(text)
+@router.message(CommandStart())
+async def cmd_start(message: Message):
+    await message.answer(tr(message.from_user.id, "start"))
 
 
-@dp.message(Command("lang"))
-async def cmd_lang(message: Message) -> None:
-    lang = get_lang(message.from_user.id if message.from_user else None)
-    prompt = "Choose language:" if lang == "en" else "Tilni tanlang:"
-    await message.answer(prompt, reply_markup=lang_keyboard())
+@router.message(Command("help"))
+async def cmd_help(message: Message):
+    await message.answer(tr(message.from_user.id, "help"), parse_mode="HTML")
 
 
-@dp.callback_query(F.data.startswith("lang:"))
-async def handle_lang_button(callback: CallbackQuery) -> None:
-    chosen = callback.data.split(":", 1)[1]
-    if chosen not in {"uz", "en"}:
+@router.message(Command("lang"))
+async def cmd_lang(message: Message):
+    uid = message.from_user.id
+    current = get_lang(uid)
+    USER_LANG[uid] = "en" if current == "uz" else "uz"
+    await message.answer(tr(uid, "lang_set"), parse_mode="HTML")
+
+
+@router.message(Command("support"))
+async def cmd_support(message: Message):
+    uid = message.from_user.id
+    if not ADMIN_USERNAME:
+        await message.answer(tr(uid, "support_missing"))
         return
-    if callback.from_user:
-        USER_LANG[callback.from_user.id] = chosen
-    msg = "Language set to English." if chosen == "en" else "Til o‘zbekchaga o‘zgartirildi."
-    await callback.answer(msg)
-    if callback.message:
-        await callback.message.edit_text(msg)
+    await message.answer(tr(uid, "support_ok").format(admin=ADMIN_USERNAME))
 
 
-@dp.message(Command("support"))
-async def cmd_support(message: Message) -> None:
-    admin = os.environ.get("ADMIN_USERNAME", "").strip().lstrip("@")
-    lang = get_lang(message.from_user.id if message.from_user else None)
-    if admin:
-        text = f"Support: @{admin}" if lang == "en" else f"Admin bilan bog‘lanish: @{admin}"
-    else:
-        text = (
-            "Admin username is not configured yet."
-            if lang == "en"
-            else "Admin kontakt manzili hali sozlanmagan."
-        )
-    await message.answer(text)
-
-
-@dp.message(F.text.regexp(IG_REGEX))
-async def handle_ig_link(message: Message) -> None:
-    match = IG_REGEX.search(message.text or "")
-    if not match:
+@router.message(F.text)
+async def handle_link(message: Message):
+    uid = message.from_user.id
+    url = clean_url(message.text or "")
+    if not url:
+        await message.answer(tr(uid, "invalid_url"))
         return
-    lang = get_lang(message.from_user.id if message.from_user else None)
-    url = re.sub(r"\?.*$", "", match.group(0))
-    status = await message.answer("Downloading..." if lang == "en" else "Yuklanmoqda...")
+
+    status_msg = await message.answer(tr(uid, "downloading"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="rh_"))
+    video_path = tmp_dir / "video.mp4"
+    caption = ""
+    downloaded = False
+
+    api_info = await fetch_instagram_api(url)
+    if api_info:
+        caption = api_info.get("caption") or ""
+        downloaded = await download_from_url(api_info["download_url"], video_path)
+
+    if not downloaded:
+        ok, ytdlp_title = await asyncio.to_thread(_ytdlp_download, url, str(tmp_dir / "yt.%(ext)s"))
+        if ok:
+            found = list(tmp_dir.glob("yt.*"))
+            if found:
+                video_path = found[0]
+                caption = caption or ytdlp_title
+                downloaded = True
+
+    if not downloaded or not video_path.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        await status_msg.edit_text(tr(uid, "download_failed"))
+        return
+
+    cache_id = f"{uid}_{message.message_id}"
+    MEDIA_CACHE[cache_id] = {
+        "video_path": str(video_path),
+        "tmp_dir": str(tmp_dir),
+        "caption": caption,
+    }
+
     try:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            file_path, meta = await asyncio.to_thread(
-                extract_meta_and_download, url, tmp_dir, False
-            )
-            key = uuid.uuid4().hex[:12]
-            MEDIA_CACHE[key] = {"url": meta["url"], "track": meta["track"], "artist": meta["artist"], "lang": lang}
-            await message.answer_video(
-                FSInputFile(file_path),
-                reply_markup=media_keyboard(key, lang),
-            )
+        await message.answer_video(
+            video=FSInputFile(video_path),
+            caption=(caption[:900] if caption else None),
+            reply_markup=media_keyboard(cache_id, uid),
+        )
+        await status_msg.delete()
     except Exception as exc:
-        logger.exception("Download error for %s: %s", url, exc)
-        err_text = (
-            "Could not download the video. The server IP may be blocked."
-            if lang == "en"
-            else "Videoni yuklab bo‘lmadi. Server IP bloklangan bo‘lishi mumkin."
-        )
-        await message.answer(err_text)
-    finally:
-        try:
-            await status.delete()
-        except Exception:
-            pass
+        logger.warning("send_video error: %s", exc)
+        await status_msg.edit_text(tr(uid, "download_failed"))
 
 
-@dp.callback_query(F.data.startswith("music:"))
-async def handle_music_button(callback: CallbackQuery) -> None:
-    key = callback.data.split(":", 1)[1]
-    meta = MEDIA_CACHE.get(key)
-    lang = (meta or {}).get("lang") or get_lang(callback.from_user.id if callback.from_user else None)
-    if not meta:
-        await callback.answer(
-            "Link expired, send it again." if lang == "en" else "Havola eskirgan, qaytadan yuboring.",
-            show_alert=True,
-        )
+@router.callback_query(F.data.startswith("music:"))
+async def cb_music(callback: CallbackQuery):
+    uid = callback.from_user.id
+    cache_id = callback.data.split(":", 1)[1]
+    entry = MEDIA_CACHE.get(cache_id)
+    if not entry or not Path(entry["video_path"]).exists():
+        await callback.answer(tr(uid, "media_expired"), show_alert=True)
         return
 
-    await callback.answer("Extracting audio..." if lang == "en" else "Musiqa ajratilmoqda...")
-    try:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            audio_path, _ = await asyncio.to_thread(
-                extract_meta_and_download, meta["url"], tmp_dir, True
-            )
-            if callback.message:
-                await callback.message.answer_audio(FSInputFile(audio_path))
-    except Exception:
-        if callback.message:
-            await callback.message.answer(
-                "Could not extract audio." if lang == "en" else "Musiqani ajratib bo‘lmadi."
-            )
-
-
-@dp.callback_query(F.data.startswith("lyrics:"))
-async def handle_lyrics_button(callback: CallbackQuery) -> None:
-    key = callback.data.split(":", 1)[1]
-    meta = MEDIA_CACHE.get(key)
-    lang = (meta or {}).get("lang") or get_lang(callback.from_user.id if callback.from_user else None)
-    if not meta:
-        await callback.answer(
-            "Link expired, send it again." if lang == "en" else "Havola eskirgan, qaytadan yuboring.",
-            show_alert=True,
-        )
+    await callback.answer(tr(uid, "audio_processing"))
+    video_path = Path(entry["video_path"])
+    mp3_path = video_path.parent / "audio.mp3"
+    ok = await extract_mp3(video_path, mp3_path)
+    if not ok:
+        await callback.message.answer(tr(uid, "audio_failed"))
         return
 
-    await callback.answer("Searching lyrics..." if lang == "en" else "So‘zlar qidirilmoqda...")
-    lyrics = await fetch_lyrics(meta.get("track", ""), meta.get("artist", ""))
+    await callback.message.answer_audio(
+        audio=FSInputFile(mp3_path),
+        title=(entry.get("caption") or "Reel Audio")[:64],
+    )
+
+
+@router.callback_query(F.data.startswith("lyrics:"))
+async def cb_lyrics(callback: CallbackQuery):
+    uid = callback.from_user.id
+    cache_id = callback.data.split(":", 1)[1]
+    entry = MEDIA_CACHE.get(cache_id)
+    if not entry:
+        await callback.answer(tr(uid, "media_expired"), show_alert=True)
+        return
+
+    await callback.answer(tr(uid, "lyrics_loading"))
+    lyrics = await search_lyrics(entry.get("caption") or "")
     if not lyrics:
-        if callback.message:
-            await callback.message.answer(
-                "No lyrics found for this video."
-                if lang == "en"
-                else "Bu video uchun qo‘shiq so‘zi topilmadi."
-            )
+        await callback.message.answer(tr(uid, "lyrics_not_found"))
         return
 
-    if callback.message:
-        for i in range(0, len(lyrics), 3900):
-            await callback.message.answer(lyrics[i : i + 3900])
+    await callback.message.answer(lyrics, parse_mode="HTML")
 
 
-async def setup_bot_commands(bot: Bot) -> None:
-    commands = [
-        BotCommand(command="start", description="Botni ishga tushirish"),
-        BotCommand(command="help", description="Foydalanish bo‘yicha yordam"),
-        BotCommand(command="lang", description="Tilni o‘zgartirish"),
-        BotCommand(command="support", description="Admin bilan bog‘lanish"),
-    ]
-    await bot.set_my_commands(commands)
-
-
-async def start_health_server() -> None:
+async def start_health_server() -> web.AppRunner:
     app = web.Application()
-    app.router.add_get("/", lambda request: web.Response(text="OK"))
+
+    async def health(_request):
+        return web.Response(text="OK")
+
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", "8080"))
-    site = web.TCPSite(runner, "0.0.0.0", port)
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info("Health server listening on 0.0.0.0:%s", port)
+    logger.info("Health server listening on 0.0.0.0:%s", PORT)
+    return runner
 
 
-async def run_bot() -> None:
-    token = os.environ.get("BOT_TOKEN", "").strip()
-    if not token:
-        logger.error("BOT_TOKEN is missing; health server stays up.")
-        while True:
-            await asyncio.sleep(3600)
-    bot = Bot(token=token)
-    await setup_bot_commands(bot)
-    await dp.start_polling(bot)
+async def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN is missing")
 
+    runner = await start_health_server()
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+    dp.include_router(router)
 
-async def main() -> None:
-    await start_health_server()
-    await run_bot()
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await runner.cleanup()
+        await bot.session.close()
 
 
 if __name__ == "__main__":

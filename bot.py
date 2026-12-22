@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -28,6 +29,12 @@ logger = logging.getLogger("reel_harbor_bot")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "").strip().lstrip("@")
+ADMIN_IDS = {
+    int(x)
+    for x in os.environ.get("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
+}
+USERS_FILE = Path(os.environ.get("USERS_FILE", "/tmp/users.json"))
 PORT = int(os.environ.get("PORT", "10000"))
 
 IG_API_URL = os.environ.get("IG_API_URL", "").strip()
@@ -68,6 +75,7 @@ TEXTS = {
         "media_expired": "Kesh muddati tugagan. Havolani qayta yuboring.",
         "lyrics_loading": "Matn qidirilyapti...",
         "lyrics_not_found": "Qo‘shiq matni topilmadi.",
+        "stats_text": "Jami foydalanuvchilar: <b>{total}</b>\nBugun faol (UTC): <b>{active_today}</b>",
     },
     "en": {
         "start": (
@@ -96,6 +104,7 @@ TEXTS = {
         "media_expired": "Cached item expired. Please send the link again.",
         "lyrics_loading": "Searching lyrics...",
         "lyrics_not_found": "Lyrics not found.",
+        "stats_text": "Total users: <b>{total}</b>\nActive today (UTC): <b>{active_today}</b>",
     },
 }
 
@@ -111,6 +120,33 @@ def get_lang(user_id: int) -> str:
 
 def tr(user_id: int, key: str) -> str:
     return TEXTS.get(get_lang(user_id), TEXTS["uz"])[key]
+
+
+def load_users() -> dict[str, list[str]]:
+    if not USERS_FILE.exists():
+        return {}
+    try:
+        return json.loads(USERS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_users(data: dict[str, list[str]]) -> None:
+    USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    USERS_FILE.write_text(json.dumps(data), encoding="utf-8")
+
+
+def track_user(user_id: int | None) -> None:
+    if not user_id:
+        return
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    data = load_users()
+    key = str(user_id)
+    dates = set(data.get(key, []))
+    if today not in dates:
+        dates.add(today)
+        data[key] = sorted(dates)
+        save_users(data)
 
 
 def clean_url(raw_text: str) -> str | None:
@@ -152,7 +188,12 @@ def _extract_download_url(payload: object) -> tuple[str | None, str]:
 
 
 async def fetch_instagram_api(url: str) -> dict | None:
-    logger.info("IG API start url=%s method=%s param=%s", IG_API_URL or "<EMPTY>", IG_API_METHOD, IG_API_PARAM)
+    logger.info(
+        "IG API start url=%s method=%s param=%s",
+        IG_API_URL or "<EMPTY>",
+        IG_API_METHOD,
+        IG_API_PARAM,
+    )
     if not IG_API_URL:
         return None
 
@@ -304,6 +345,18 @@ def media_keyboard(cache_id: str, user_id: int) -> InlineKeyboardMarkup:
 router = Router()
 
 
+@router.message.outer_middleware()
+async def track_message_user(handler, event: Message, data: dict):
+    track_user(event.from_user.id if event.from_user else None)
+    return await handler(event, data)
+
+
+@router.callback_query.outer_middleware()
+async def track_callback_user(handler, event: CallbackQuery, data: dict):
+    track_user(event.from_user.id if event.from_user else None)
+    return await handler(event, data)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message):
     await message.answer(tr(message.from_user.id, "start"))
@@ -329,6 +382,22 @@ async def cmd_support(message: Message):
         await message.answer(tr(uid, "support_missing"))
         return
     await message.answer(tr(uid, "support_ok").format(admin=ADMIN_USERNAME))
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message):
+    uid = message.from_user.id
+    if ADMIN_IDS and uid not in ADMIN_IDS:
+        return
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    users_data = load_users()
+    total = len(users_data)
+    active_today = sum(1 for dates in users_data.values() if today in dates)
+    await message.answer(
+        tr(uid, "stats_text").format(total=total, active_today=active_today),
+        parse_mode="HTML",
+    )
 
 
 @router.message(F.text)
